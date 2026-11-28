@@ -67,8 +67,18 @@ export default function PortalPage() {
   return (
     <main className="pt-main">
       <header className="pt-head">
-        <h1>入口</h1>
-        <p className="pt-sub">只指路，不在这页干活。</p>
+        <img
+          className="pt-avatar"
+          src="/avatar.jpg"
+          alt="站点头像"
+          width={64}
+          height={64}
+          onError={(e) => { e.currentTarget.style.display = 'none'; }}
+        />
+        <div>
+          <h1>入口</h1>
+          <p className="pt-sub">只指路，不在这页干活。</p>
+        </div>
       </header>
 
       <section className="pt-section">

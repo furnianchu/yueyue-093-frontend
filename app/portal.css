@@ -7,6 +7,12 @@
   min-height: 100vh;
   font: 15px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif;
 }
+.pt-head { display: flex; align-items: center; gap: 14px; }
+.pt-avatar {
+  width: 64px; height: 64px; flex: none;
+  border-radius: 50%; object-fit: cover;
+  border: 1px solid #2c2c33; background: #141418;
+}
 .pt-head h1 { margin: 0; font-size: 28px; letter-spacing: .04em; }
 .pt-sub { margin: 4px 0 0; color: #8b8b93; font-size: 14px; }
 .pt-section { margin-top: 30px; }
@@ -76,4 +82,5 @@
 @media (max-width: 480px) {
   .pt-day { width: 5px; }
   .pt-time { width: 100%; margin-left: 0; }
+  .pt-avatar { width: 52px; height: 52px; }
 }

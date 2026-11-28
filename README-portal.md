@@ -23,6 +23,9 @@
 
 ## 顺序（备份必须在解压之前）
 
+> 这是**全量包**：6 个文件一次覆盖。上一包 `portal-next.zip` 有没有成功落地都不影响，
+> 解压这一包即补齐导引、心跳和头像。若 `app/home-view.tsx` 已经存在，备份那行可跳过。
+
 > Termux 自带的是 Info-ZIP UnZip 6.00，**不支持 `-O`**（那是 Debian 补丁版才有的参数）。
 > 本包内所有文件名均为 ASCII，直接 `unzip -o` 即可，不需要任何编码参数。
 
@@ -33,10 +36,10 @@ cd ~ && git clone https://github.com/furnianchu/yueyue-093-frontend.git site && 
 cp app/page.tsx app/home-view.tsx     # ① 原首页原地备份（已做过可跳过）
 ```
 ```sh
-unzip -o ~/storage/downloads/portal-next.zip
+unzip -o /storage/emulated/0/downloads/portal-next-avatar.zip
 ```
 ```sh
-git add -A && git commit -m "feat: / 导引栏 + 服务心跳" && git push
+git add -A && git commit -m "feat: / 导引栏 + 服务心跳 + 站点头像" && git push
 ```
 
 推完 Cloudflare 自动拉起部署。想立刻看状态数据，打开 `/` 即可；若平台有构建缓存，等一次部署完成再刷。
@@ -47,6 +50,47 @@ git add -A && git commit -m "feat: / 导引栏 + 服务心跳" && git push
 真正的组件仍在 `app/home-view.tsx`，物理目录和原来的 `app/page.tsx` 完全一样，
 所以它内部 `../components/...`、`../lib/...` 之类相对导入一层都不用改。
 若原页面另有 `export const metadata`，`/home` 不会继承，需要的话在 `app/home/page.tsx` 补一行具名导出。
+
+
+## 站点头像（本包新加）
+
+那张图在你手机里，我这边读不到（消息里只有路径文本，不是上传进对话的图片）。
+所以**不用传给我**，直接照你给的原文 cp 两处：
+
+```sh
+cd ~/site
+```
+```sh
+cp /storage/emulated/0/Pictures/QQ/Image_320934903768403.jpg public/avatar.jpg
+```
+```sh
+cp /storage/emulated/0/Pictures/QQ/Image_320934903768403.jpg app/icon.jpg
+```
+
+- `public/avatar.jpg` → 导引页顶部 64px 圆形头像，`object-fit: cover` 居中裁，窄屏 52px。
+  文件不在时 `onError` 自动隐藏，**不会显示破图**。
+- `app/icon.jpg` → 浏览器标签 favicon。这是 Next.js App Router 的**静态文件约定**，
+  放对路径框架自动往 `<head>` 注入 `<link rel="icon">`，不用改 `app/layout.tsx`、不用转 ico、不用装图像库。
+- 想顺带要 Apple 触屏图标 / 分享图，再各 cp 一份成 `app/apple-icon.jpg`、`app/opengraph-image.jpg`。
+
+先核一眼有没有显式 icons 覆盖文件约定：
+
+```sh
+grep -n "icons" app/layout.tsx
+```
+
+若已有 `icons: {...}`，把它改成 `icons: { icon: '/icon.jpg' }` 或删掉那行让约定生效。
+
+两点实话：
+
+- 原图非方形时，页面头像靠 CSS 裁圆没问题；favicon 会被按比例缩到 16/32，可能略变形。
+  原图若好几 MB，标签图标也会跟着变大。
+- 想要**居中裁方 + 压缩 + 多尺寸 ico/png 全套**，把这张图直接发进对话（像之前截图那样上传），
+  我处理完出一个带 `app/icon.png` 的替换包。
+- 静态 icon 约定没在 Cloudflare Workers 构建里实跑过；若部署后 `<head>` 没出现 icon link，
+  兜底是在 `app/layout.tsx` 的 metadata 里显式写 `icons: { icon: '/avatar.jpg' }`。
+
+`public/` 目录仓库里已有；万一没有就 `mkdir -p public`。
 
 ## 唯一要填的文件：`lib/nav.ts`
 
@@ -79,6 +123,8 @@ git add -A && git commit -m "feat: / 导引栏 + 服务心跳" && git push
 3. 临时把 `lib/nav.ts` 里 GitHub 的 `summaryUrl` 改成一个不存在的地址并推一次：
    GitHub 那项应变成「读不到」+ 采集告警，**而不是一排绿格**。
 4. 手机窄屏下 90 格应能折行，不横向溢出。
+5. 头像：页头出现圆形图；浏览器标签出现图标。把 `public/avatar.jpg` 临时改名，
+   页头应只剩标题、不出现破图。
 
 ## 边界
 
