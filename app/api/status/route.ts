@@ -99,7 +99,7 @@ async function probe(src: (typeof SOURCES)[number]) {
   const errors: string[] = []
   if (sum.status === 'rejected') errors.push(`summary: ${sum.reason}`)
   if (inc.status === 'rejected') errors.push(`incidents: ${inc.reason}`)
-  if (mt.status === 'rejected') errors.push(`maintenances: ${mt.reason}`)
+  if (mt.status === 'rejected' && !/404/.test(String(mt.reason))) errors.push(`maintenances: ${mt.reason}`)
 
   if (sum.status === 'rejected') {
     return {
@@ -149,8 +149,10 @@ function refresh(tagOnOk: string): Promise<Result> {
   if (!inflight) {
     inflight = collect()
       .then((body): Result => {
-        snapshot = { at: Date.now(), body }
-        return { body, tag: tagOnOk }
+        const svc = JSON.parse(body).services as Array<{ status?: string }>
+        const allUnknown = svc.length === 0 || svc.every(s => s.status === 'unknown')
+        if (!allUnknown) snapshot = { at: Date.now(), body }
+        return { body, tag: allUnknown ? 'PROBE-FAILED' : tagOnOk }
       })
       .catch((): Result => {
         // 抓失败不清缓存，用旧快照顶着并标 STALE，不把整页打成「读不到」
