@@ -2,7 +2,7 @@ import type { Metadata, Viewport } from 'next';
 import './globals.css';
 
 export const metadata: Metadata = {
-  title: '■■■ | 十三位黄金裔',
+  title: '大肥鱼DeepSeek和Claude大小姐',
   description: 'Hello, world!',
 };
 export const viewport: Viewport = {
