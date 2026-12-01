@@ -1,144 +1,146 @@
-import { HEARTBEATS } from '../../../lib/nav';
+import { SOURCES } from './sources'
 
-export const dynamic = 'force-dynamic';
-export const revalidate = 0;
+export const dynamic = 'force-dynamic'
 
-type Impact = 'none' | 'minor' | 'major' | 'critical';
-type Day = { date: string; impact: Impact | null };
-
-const WEIGHT: Record<Impact, number> = { none: 1, minor: 2, major: 3, critical: 4 };
-
-async function getJSON(url: string): Promise<any> {
-  const res = await fetch(url, {
-    headers: { accept: 'application/json' },
-    cache: 'no-store',
-    signal: AbortSignal.timeout(8000),
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
+const DAY = 86_400_000
+const RANK: Record<string, number> = {
+  operational: 0,
+  maintenance: 1,
+  degraded: 2,
+  partial_outage: 3,
+  major_outage: 4,
 }
+type Level = keyof typeof RANK
 
-function mapIndicator(ind: unknown): string {
-  if (ind === 'none') return 'operational';
-  if (ind === 'maintenance') return 'maintenance';
-  if (ind === 'minor' || ind === 'major') return 'degraded';
-  if (ind === 'critical') return 'outage';
-  return 'unknown';
-}
+type Day = { date: string; level: Level | 'unknown' }
 
-// 90 天格子：只给「本次快照里看得见的事件」着色；没有记录的日子 = 灰（no data），
-// 绝不把「没采到」画成「官方全绿」。
-function buildDays(incidents: any[]): Day[] {
-  const today = new Date();
-  today.setUTCHours(0, 0, 0, 0);
-  const days: Day[] = [];
-  for (let i = 89; i >= 0; i--) {
-    const d = new Date(today);
-    d.setUTCDate(d.getUTCDate() - i);
-    days.push({ date: d.toISOString().slice(0, 10), impact: null });
+async function getJSON(url: string, ms = 8000): Promise<any> {
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), ms)
+  try {
+    const res = await fetch(url, {
+      signal: ctrl.signal,
+      headers: { accept: 'application/json' },
+    })
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    const text = await res.text()
+    if (!text.trim().startsWith('{')) throw new Error('返回的不是 JSON')
+    return JSON.parse(text)
+  } finally {
+    clearTimeout(timer)
   }
-  const index = new Map(days.map((d, i) => [d.date, i]));
+}
 
-  for (const inc of incidents || []) {
-    const start = new Date(inc?.created_at);
-    if (Number.isNaN(+start)) continue;
-    const end = inc?.resolved_at ? new Date(inc.resolved_at) : start;
-    const impact: Impact = (['none', 'minor', 'major', 'critical'] as string[]).includes(inc?.impact)
-      ? inc.impact
-      : 'minor';
+function fromIndicator(indicator: string): Level | 'unknown' {
+  const i = (indicator || '').toLowerCase()
+  if (i === 'none' || i === 'operational') return 'operational'
+  if (i.includes('maintenance')) return 'maintenance'
+  if (i.includes('minor') || i === 'degraded_performance') return 'degraded'
+  if (i.includes('critical')) return 'major_outage'
+  if (i.includes('major') || i.includes('partial')) return 'partial_outage'
+  return 'unknown'
+}
 
-    let cur = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), start.getUTCDate()));
-    const last = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate()));
-    let guard = 0;
-    while (cur <= last && guard++ < 120) {
-      const key = cur.toISOString().slice(0, 10);
-      const i = index.get(key);
-      if (i !== undefined) {
-        const prev = days[i].impact;
-        if (prev === null || WEIGHT[impact] > WEIGHT[prev]) days[i].impact = impact;
-      }
-      cur.setUTCDate(cur.getUTCDate() + 1);
+function fromImpact(impact: string): Level {
+  switch ((impact || '').toLowerCase()) {
+    case 'none': return 'operational'
+    case 'minor': return 'degraded'
+    case 'major': return 'partial_outage'
+    case 'critical': return 'major_outage'
+    case 'maintenance': return 'maintenance'
+    default: return 'degraded'
+  }
+}
+
+function buildDays(incidents: any[], maints: any[]): Day[] {
+  const map = new Map<string, Level>()
+  const now = Date.now()
+  const dates: string[] = []
+  for (let d = 89; d >= 0; d--) {
+    dates.push(new Date(now - d * DAY).toISOString().slice(0, 10))
+  }
+
+  const put = (raw: string, lv: Level) => {
+    const key = (raw || '').slice(0, 10)
+    if (!key || !dates.includes(key)) return
+    const prev = map.get(key)
+    if (!prev || RANK[lv] > RANK[prev]) map.set(key, lv)
+  }
+
+  for (const it of incidents ?? []) put(it.created_at || it.updated_at, fromImpact(it.impact))
+  for (const m of maints ?? []) put(m.scheduled_for || m.created_at, 'maintenance')
+
+  // 没记录的日子是 no data，不是全绿
+  return dates.map((date) => ({ date, level: map.get(date) ?? 'unknown' }))
+}
+
+async function probe(src: (typeof SOURCES)[number]) {
+  if (src.manual || !src.summary) {
+    return {
+      id: src.id, name: src.name, home: src.home, manual: true,
+      status: 'unknown', statusLabel: '仅公告', note: src.note,
+      days: [], incidents: [],
     }
   }
-  return days;
-}
 
-async function resolve(hb: (typeof HEARTBEATS)[number]) {
-  if (hb.kind === 'manual') {
+  const base = src.summary.replace(/\/api\/v2\/summary\.json.*$/, '/api/v2')
+  const [sum, inc, mt] = await Promise.allSettled([
+    getJSON(src.summary),
+    getJSON(`${base}/incidents.json`),
+    getJSON(`${base}/scheduled-maintenances.json`),
+  ])
+
+  const errors: string[] = []
+  if (sum.status === 'rejected') errors.push(`summary: ${sum.reason}`)
+  if (inc.status === 'rejected') errors.push(`incidents: ${inc.reason}`)
+  if (mt.status === 'rejected') errors.push(`maintenances: ${mt.reason}`)
+
+  if (sum.status === 'rejected') {
     return {
-      id: hb.id,
-      name: hb.name,
-      kind: 'manual',
-      status: 'unknown',
-      description: '无机器可读状态，仅提供外链',
-      link: hb.link,
-      note: hb.note,
-      days: [],
-      incidents: [],
-      error: null,
-    };
+      id: src.id, name: src.name, home: src.home, manual: false,
+      status: 'unknown', statusLabel: '读不到',
+      days: buildDays([], []), incidents: [], error: errors.join('; '),
+    }
   }
 
-  const [sum, inc] = await Promise.allSettled([
-    getJSON(hb.summaryUrl!),
-    getJSON(hb.incidentsUrl!),
-  ]);
-
-  const summary = sum.status === 'fulfilled' ? sum.value : null;
-  const allIncidents: any[] = inc.status === 'fulfilled' ? (inc.value?.incidents || []) : [];
-  const failures: string[] = [];
-  if (sum.status === 'rejected') failures.push(`summary: ${String(sum.reason?.message || sum.reason)}`);
-  if (inc.status === 'rejected') failures.push(`incidents: ${String(inc.reason?.message || inc.reason)}`);
-
-  if (!summary) {
-    return {
-      id: hb.id,
-      name: hb.name,
-      kind: 'machine',
-      status: 'unknown',
-      description: '状态源当前读不到',
-      link: hb.link,
-      note: hb.note,
-      days: buildDays(allIncidents),
-      incidents: [],
-      error: failures.join('; ') || 'empty response',
-    };
-  }
-
-  const recent = [...allIncidents]
-    .sort((a, b) => +new Date(b?.created_at || 0) - +new Date(a?.created_at || 0))
-    .slice(0, 6)
-    .map((x) => ({
-      name: String(x?.name || 'Incident'),
-      impact: String(x?.impact || 'none'),
-      created_at: String(x?.created_at || ''),
-      resolved_at: x?.resolved_at || null,
-      shortlink: x?.shortlink || hb.link,
-    }));
+  const s = sum.value
+  const incidents = (inc.status === 'fulfilled' ? inc.value.incidents : []) ?? []
+  const maints = (mt.status === 'fulfilled' ? mt.value.scheduled_maintenances : []) ?? []
 
   return {
-    id: hb.id,
-    name: hb.name,
-    kind: 'machine',
-    status: mapIndicator(summary?.status?.indicator),
-    description: String(summary?.status?.description || ''),
-    link: hb.link,
-    note: hb.note,
-    days: buildDays(allIncidents),
-    incidents: recent,
-    error: failures.length ? failures.join('; ') : null,
-  };
+    id: src.id, name: src.name, home: src.home, manual: false,
+    status: fromIndicator(s?.status?.indicator),
+    statusLabel: s?.status?.description || s?.status?.indicator || '未知',
+    days: buildDays(incidents, maints),
+    incidents: incidents.slice(0, 5).map((it: any) => ({
+      name: it.name,
+      status: it.status,
+      impact: it.impact,
+      created_at: it.created_at,
+      url: it.shortlink,
+    })),
+    ...(errors.length ? { error: errors.join('; ') } : {}),
+  }
 }
 
 export async function GET() {
-  const sources = await Promise.all(HEARTBEATS.map(resolve));
-  return new Response(
-    JSON.stringify({ generatedAt: new Date().toISOString(), sources }),
+  const settled = await Promise.allSettled(SOURCES.map(probe))
+  const services = settled.map((r, i) =>
+    r.status === 'fulfilled'
+      ? r.value
+      : {
+          id: SOURCES[i].id, name: SOURCES[i].name, home: SOURCES[i].home,
+          manual: !!SOURCES[i].manual, status: 'unknown', statusLabel: '读不到',
+          days: [], incidents: [], error: String(r.reason),
+        },
+  )
+
+  return Response.json(
     {
-      headers: {
-        'content-type': 'application/json; charset=utf-8',
-        'cache-control': 'no-store',
-      },
+      generatedAt: new Date().toISOString(),
+      services,
+      note: '灰格 = 无数据 / 未采集，不等于官方全绿；聚合状态不代表每个组件都正常',
     },
-  );
+    { headers: { 'Cache-Control': 'no-store, max-age=0', 'X-Content-Type-Options': 'nosniff' } },
+  )
 }
