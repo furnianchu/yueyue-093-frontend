@@ -3,6 +3,10 @@ import { SOURCES } from './sources'
 export const dynamic = 'force-dynamic'
 
 const DAY = 86_400_000
+const WINDOW_MS = 5 * 60_000   // 定时档：5 分钟内复用同一份快照
+const FRESH_MIN_MS = 60_000    // 实时档：每实例 60 秒最多真抓一次
+const TIMEOUT_MS = 8_000
+
 const RANK: Record<string, number> = {
   operational: 0,
   maintenance: 1,
@@ -11,10 +15,15 @@ const RANK: Record<string, number> = {
   major_outage: 4,
 }
 type Level = keyof typeof RANK
-
 type Day = { date: string; level: Level | 'unknown' }
 
-async function getJSON(url: string, ms = 8000): Promise<any> {
+// —— 模块级缓存：每个 Worker isolate 各自一份，不跨实例共享 ——
+type Result = { body: string; tag: string }
+let snapshot: { at: number; body: string } | null = null
+let inflight: Promise<Result> | null = null
+let lastFreshAt = 0
+
+async function getJSON(url: string, ms = TIMEOUT_MS): Promise<any> {
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), ms)
   try {
@@ -59,17 +68,14 @@ function buildDays(incidents: any[], maints: any[]): Day[] {
   for (let d = 89; d >= 0; d--) {
     dates.push(new Date(now - d * DAY).toISOString().slice(0, 10))
   }
-
   const put = (raw: string, lv: Level) => {
     const key = (raw || '').slice(0, 10)
     if (!key || !dates.includes(key)) return
     const prev = map.get(key)
     if (!prev || RANK[lv] > RANK[prev]) map.set(key, lv)
   }
-
   for (const it of incidents ?? []) put(it.created_at || it.updated_at, fromImpact(it.impact))
   for (const m of maints ?? []) put(m.scheduled_for || m.created_at, 'maintenance')
-
   // 没记录的日子是 no data，不是全绿
   return dates.map((date) => ({ date, level: map.get(date) ?? 'unknown' }))
 }
@@ -113,17 +119,14 @@ async function probe(src: (typeof SOURCES)[number]) {
     statusLabel: s?.status?.description || s?.status?.indicator || '未知',
     days: buildDays(incidents, maints),
     incidents: incidents.slice(0, 5).map((it: any) => ({
-      name: it.name,
-      status: it.status,
-      impact: it.impact,
-      created_at: it.created_at,
-      url: it.shortlink,
+      name: it.name, status: it.status, impact: it.impact,
+      created_at: it.created_at, url: it.shortlink,
     })),
     ...(errors.length ? { error: errors.join('; ') } : {}),
   }
 }
 
-export async function GET() {
+async function collect(): Promise<string> {
   const settled = await Promise.allSettled(SOURCES.map(probe))
   const services = settled.map((r, i) =>
     r.status === 'fulfilled'
@@ -134,13 +137,63 @@ export async function GET() {
           days: [], incidents: [], error: String(r.reason),
         },
   )
+  return JSON.stringify({
+    generatedAt: new Date().toISOString(),
+    services,
+    note: '灰格 = 无数据 / 未采集，不等于官方全绿；聚合状态不代表每个组件都正常',
+  })
+}
 
-  return Response.json(
-    {
-      generatedAt: new Date().toISOString(),
-      services,
-      note: '灰格 = 无数据 / 未采集，不等于官方全绿；聚合状态不代表每个组件都正常',
+// 并发锁：窗口过期的那一刻只放一个真抓，其余复用同一个 Promise，防惊群
+function refresh(tagOnOk: string): Promise<Result> {
+  if (!inflight) {
+    inflight = collect()
+      .then((body): Result => {
+        snapshot = { at: Date.now(), body }
+        return { body, tag: tagOnOk }
+      })
+      .catch((): Result => {
+        // 抓失败不清缓存，用旧快照顶着并标 STALE，不把整页打成「读不到」
+        if (snapshot) return { body: snapshot.body, tag: 'STALE' }
+        return {
+          body: JSON.stringify({
+            generatedAt: new Date().toISOString(), services: [],
+            note: '采集失败且无历史快照',
+          }),
+          tag: 'ERROR',
+        }
+      })
+      .finally(() => { inflight = null })
+  }
+  return inflight
+}
+
+function current(force: boolean): Promise<Result> {
+  const now = Date.now()
+  const age = snapshot ? now - snapshot.at : Infinity
+
+  // 定时档：窗口内一律 HIT，零出网
+  if (!force && snapshot && age < WINDOW_MS) {
+    return Promise.resolve({ body: snapshot.body, tag: 'HIT' })
+  }
+  // 实时档：60 秒内的重复 ?fresh=1 直接回快照，挡住循环 curl
+  if (force && snapshot && now - lastFreshAt < FRESH_MIN_MS) {
+    return Promise.resolve({ body: snapshot.body, tag: 'FRESH-RATE-LIMITED' })
+  }
+  if (force) lastFreshAt = now
+  return refresh(force ? 'FRESH' : 'MISS')
+}
+
+export async function GET(req: Request) {
+  const force = new URL(req.url).searchParams.has('fresh')
+  const { body, tag } = await current(force)
+  return new Response(body, {
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      // 浏览器永远不吃旧快照；节流做在 Worker 内存里，不靠 Cache-Control
+      'cache-control': 'no-store, max-age=0',
+      'x-status-mode': tag,
+      'x-content-type-options': 'nosniff',
     },
-    { headers: { 'Cache-Control': 'no-store, max-age=0', 'X-Content-Type-Options': 'nosniff' } },
-  )
+  })
 }
