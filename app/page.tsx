@@ -58,7 +58,23 @@ export default function PortalPage() {
     };
   }, []);
 
-  const sources = data?.sources || [];
+  const raw: any[] = (data as any)?.sources || (data as any)?.services || [];
+  const normLevel = (v: any): string | null =>
+    v === 'major_outage' || v === 'partial_outage' ? 'outage' : (v ?? null);
+  const sources: Source[] = raw.map((x: any) => ({
+    id: x.id, name: x.name,
+    kind: x.kind ?? (x.manual ? 'manual' : 'machine'),
+    status: x.status === 'major_outage' || x.status === 'partial_outage' ? 'outage' : x.status,
+    description: x.description ?? x.statusLabel ?? '',
+    link: x.link ?? x.home ?? '',
+    note: x.note ?? '',
+    days: (x.days || []).map((d: any) => ({ date: d.date, impact: normLevel(d.impact ?? d.level) })),
+    incidents: (x.incidents || []).map((it: any) => ({
+      name: it.name, impact: it.impact, created_at: it.created_at,
+      resolved_at: it.resolved_at ?? null, shortlink: it.shortlink ?? it.url ?? '',
+    })),
+    error: x.error ?? null,
+  }));
   const allDown = data ? sources.filter((s) => s.kind === 'machine').every((s) => s.status === 'unknown') : false;
   const ok = sources.filter((s) => s.status === 'operational').length;
   const bad = sources.filter((s) => s.status === 'degraded' || s.status === 'outage' || s.status === 'maintenance').length;
